@@ -28,6 +28,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resolveRefToSha } from "./render.ts";
+import { parseSexp } from "./textdiff.ts";
 
 // =============================================================================
 // Types — model kicad-cli's JSON shape (drc.v1 / erc.v1).
@@ -362,12 +363,89 @@ export function checkKindFor(filePath: string): CheckKind | null {
   return null;
 }
 
+/** Return a path relative to root, refusing to leave the snapshot tree. */
+function relativeInside(root: string, file: string): string {
+  const rel = path.relative(root, file);
+  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`schematic path outside snapshot: ${file}`);
+  }
+  return rel;
+}
+
+/** Copy only sheets referenced by the materialised schematic, recursively.
+ *  KiCad resolves each Sheetfile relative to the sheet that contains it,
+ *  not the root. Read each dependency from the same side as its parent. */
+function materializeSheetChildren(
+  filePath: string,
+  target: string,
+  ref: string,
+  repoRoot: string | null,
+  tmpDir: string,
+): void {
+  const working = ref === "" || ref === "working";
+  const active = new Set<string>();
+  const visited = new Set<string>();
+
+  function visit(source: string, dest: string): void {
+    active.add(dest);
+    let root;
+    try {
+      [root] = parseSexp(fs.readFileSync(dest, "utf8"));
+    } catch (e) {
+      throw new Error(`cannot parse schematic ${source}: ${e}`);
+    }
+    if (!Array.isArray(root) || root[0] !== "kicad_sch") {
+      throw new Error(`not a KiCad schematic: ${source}`);
+    }
+    for (const sheet of root) {
+      if (!Array.isArray(sheet) || sheet[0] !== "sheet") continue;
+      const property = sheet.find(node =>
+        Array.isArray(node) && node[0] === "property" &&
+        typeof node[1] === "string" && /^(sheetfile|sheet file)$/i.test(node[1]));
+      const name = Array.isArray(property) ? property[2] : undefined;
+      // Absolute paths and variables could make KiCad read the live tree
+      // instead of the materialised snapshot. Only literal relative sheets
+      // can be reproduced without rewriting the schematic.
+      if (typeof name !== "string" || !name.endsWith(".kicad_sch") ||
+          path.isAbsolute(name) || path.win32.isAbsolute(name) ||
+          /^[A-Za-z]:|^~|\$[{(]/.test(name)) {
+        throw new Error(`unsupported Sheetfile in ${source}: ${name}`);
+      }
+      const childSource = path.resolve(path.dirname(source), name);
+      const childDest = path.resolve(path.dirname(dest), name);
+      relativeInside(tmpDir, childDest);
+      if (active.has(childDest)) throw new Error(`cyclic schematic hierarchy: ${childSource}`);
+      if (visited.has(childDest)) continue;
+      let content: Buffer;
+      try {
+        content = working
+          ? fs.readFileSync(childSource)
+          : execFileSync("git", ["-C", repoRoot!, "show",
+              `${ref}:${relativeInside(repoRoot!, childSource).split(path.sep).join("/")}`], {
+              maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+            });
+      } catch (e) {
+        const side = working ? "working tree" : ref;
+        throw new Error(`cannot read schematic sheet ${childSource} at ${side}: ${e}`);
+      }
+      fs.mkdirSync(path.dirname(childDest), { recursive: true });
+      fs.writeFileSync(childDest, content);
+      visit(childSource, childDest);
+    }
+    active.delete(dest);
+    visited.add(dest);
+  }
+
+  visit(path.resolve(filePath), target);
+}
+
 /** Materialise a file at a git ref into a temp directory along with its
  *  sibling .kicad_pro / .kicad_prl. DRC depends on the project (board
  *  setup rules live in .kicad_pro), so we have to extract the project
  *  alongside the .kicad_pcb / .kicad_sch — without it kicad-cli falls back
  *  to defaults and reports a different set of violations than the user
- *  would see in the GUI.
+ *  would see in the GUI. ERC also needs the complete referenced sheet
+ *  hierarchy with its relative paths preserved.
  *
  *  We use a dedicated temp directory instead of the writeContentToTempBeside
  *  pattern from render.ts because `check` doesn't need cache parity with the
@@ -383,10 +461,23 @@ function materializeAtRef(
   repoRoot: string | null,
   tmpDir: string,
 ): string | null {
+  // git reports the repo root with symlinks resolved (/private/var on macOS)
+  // but the CLI path may still go through one (/var): compare real paths.
+  // The directory may exist only at the ref, so fall back to the given path.
+  const dir = path.dirname(path.resolve(filePath));
+  if (fs.existsSync(dir)) filePath = path.join(fs.realpathSync(dir), path.basename(filePath));
   const base = path.basename(filePath);
   const stem = base.replace(/\.[^.]+$/, "");
   const ext = path.extname(base);
-  const target = path.join(tmpDir, base);
+  // Keep the repository-relative layout for schematics so even a sheet
+  // referenced through "../" can stay inside the scratch tree. Outside
+  // Git, mirror the path relative to the filesystem root.
+  const targetDir = ext === ".kicad_sch"
+    ? path.join(tmpDir, path.dirname(relativeInside(
+        repoRoot ?? path.parse(path.resolve(filePath)).root, filePath)))
+    : tmpDir;
+  const target = path.join(targetDir, base);
+  fs.mkdirSync(targetDir, { recursive: true });
 
   if (ref === "" || ref === "working") {
     if (!fs.existsSync(filePath)) return null;
@@ -397,9 +488,10 @@ function materializeAtRef(
     for (const sibExt of [".kicad_pro", ".kicad_prl"]) {
       const sib = path.join(origDir, origStem + sibExt);
       if (fs.existsSync(sib)) {
-        fs.copyFileSync(sib, path.join(tmpDir, stem + sibExt));
+        fs.copyFileSync(sib, path.join(targetDir, stem + sibExt));
       }
     }
+    if (ext === ".kicad_sch") materializeSheetChildren(filePath, target, ref, repoRoot, tmpDir);
     return target;
   }
 
@@ -423,9 +515,10 @@ function materializeAtRef(
       const sibContent = execFileSync("git", ["-C", repoRoot, "show", `${ref}:${sibRel}`], {
         maxBuffer: 32 * 1024 * 1024,
       });
-      fs.writeFileSync(path.join(tmpDir, stem + sibExt), sibContent);
+      fs.writeFileSync(path.join(targetDir, stem + sibExt), sibContent);
     }
   }
+  if (ext === ".kicad_sch") materializeSheetChildren(filePath, target, ref, repoRoot, tmpDir);
   return target;
 }
 
