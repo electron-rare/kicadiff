@@ -216,6 +216,12 @@ rule (clearance, track width, …) に依存するので siblings の抽出は
 必須。working tree の汚染を避けるための finally unlink ダンスは
 tmpdir 一括削除に集約できる。
 
+ERC は階層シートも必要なので、各 `sheet` の `Sheetfile` を再帰的に
+たどり、同じ ref (working tree / index / commit) のファイルだけを
+相対パスを保って展開する。リポジトリ内の `../` も扱えるが、
+絶対パス・変数展開・スナップショット外の参照や欠落シートはエラーとする。
+部分的な ERC 結果で gate が誤って成功するのを防ぐため。
+
 終了コードは「**新規違反があれば 1**」。pre-existing な違反が残って
 いるだけでは fail しない — PR gate の意図は「この変更が違反を持ち
 込んだか」であって「全違反ゼロか」ではないため。CI で全違反ゼロを

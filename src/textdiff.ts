@@ -88,6 +88,7 @@ export function parseSexp(src: string): Sexp[] {
     const c = src[i];
     if (c === "(") { i++; result.push(readList()); skipWs(); }
     else if (c === '"') { i++; result.push(readString()); skipWs(); }
+    else if (c === ")") { throw new Error("unexpected closing parenthesis"); }
     else { result.push(readAtom()); skipWs(); }
   }
   return result;
